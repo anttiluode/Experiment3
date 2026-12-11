@@ -1,5 +1,7 @@
 # Experiment3 — Two embodied minds
 
+![pic](twominds.png)
+
 Two independent agent states share one frozen Qwen3-1.7B, DeiT and optional SDXL-Turbo. Each has its own private history, inbox, fatigue, position, visual input, executive vote and motor goal. They take turns computing in a shared persistent gallery.
 
 ## Run
