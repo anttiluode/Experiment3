@@ -321,13 +321,18 @@ def main():
             self.name=name; self.pose=np.array(pose,dtype=float); self.color=color
             self.history=[]; self.inbox=[]; self.trail=[self.pose.tolist()]
             self.fatigue=torch.zeros_like(center); self.goal=torch.zeros_like(center)
-            self.thought=""; self.action="wait"; self.intent="roam"; self.vote={}
+            self.thought=""; self.action="wait"; self.intent="roam"; self.vote={}; self.vote_mean={}; self.lift={}; self.last_mode=None
             self.last_paint=-1e9; self.last_speech=-1e9; self.nudge=""
             self.gist=None; self.frame=""; self.seeing=[]
 
-    first=room.spawn()
-    second=next((np.array([first[0]+dx,first[1]+dz,0.]) for dx,dz in [(1.5,0),(-1.5,0),(0,1.5),(0,-1.5),(3,0),(-3,0),(0,3),(0,-3)] if room.valid_pose(np.array([first[0]+dx,first[1]+dz,0.]))),None)
-    if second is None: raise RuntimeError("Cannot spawn second agent safely")
+    def spawn_side(sign):
+        for radius in (2.,2.5,1.5,3.,4.,5.,6.,8.):
+            for offset in (0.,1.,-1.,2.,-2.):
+                p=np.array([sign*radius,offset,sign*math.pi/2])
+                if room.valid_pose(p): return p
+        raise RuntimeError("No safe side spawn")
+    first=spawn_side(-1)
+    second=spawn_side(1)
     minds=[Mind("A",first,"#438ad0"),Mind("B",second,"#d49a45")]
     sprites={}
     for m in minds:
@@ -370,7 +375,7 @@ def main():
                 return replace_out(o,out_tensor(o)+push.to(out_tensor(o).dtype))
             handle=resid_module(brain.model,brain.l_steer).register_forward_hook(hook)
         try:
-            kw=dict(max_new_tokens=n,do_sample=True,temperature=.8,top_p=.9,
+            kw=dict(max_new_tokens=n,do_sample=True,temperature=.8,top_p=.9,repetition_penalty=1.18,no_repeat_ngram_size=4,
                     attention_mask=torch.ones_like(ids),pad_token_id=brain.tok.eos_token_id,use_cache=False)
             if bad_ids: kw["bad_words_ids"]=bad_ids
             out=brain.model.generate(ids,**kw)
@@ -424,7 +429,7 @@ def main():
     speech=[]; tick=0
     def snapshot():
         return [dict(name=m.name,color=m.color,pose=m.pose.tolist(),trail=m.trail,
-                     thought=m.thought,action=m.action,intent=m.intent,vote=m.vote,
+                     thought=m.thought,action=m.action,intent=m.intent,vote=m.vote,lift=m.lift,
                      frame=jpg(view(m,minds[1-i])),sense=sense(m,minds[1-i]),heard=m.inbox[-4:],
                      seeing=m.seeing) for i,m in enumerate(minds)]
     try:
@@ -436,6 +441,10 @@ def main():
                 other=minds[1-i]
                 with lock: cmd=pending.pop(m.name,{})
                 if "nudge" in cmd: m.nudge=str(cmd["nudge"])[:300]
+                if m.last_mode!=mode:
+                    m.vote_mean.clear(); m.last_mode=mode
+                if m.intent=="approach" and sense(m,other)["distance"]<=1.8:
+                    m.intent="stay"
                 im=view(m,other); v=eye.encode(im)
                 M=S if mode=="shuffled" else R
                 if tick%3==0 or cmd or m.gist is None:
@@ -445,19 +454,29 @@ def main():
                     m.thought,m.gist=generate(prompt+"\nMy next private thought:",push)
                     m.history=(m.history+[m.thought])[-4:]
                     m.goal=unit((unit(m.gist)-qm)@M)
-                    options=["stay","roam","approach"]
+                    options=["stay","roam"]
+                    if sense(m,other)["distance"]>1.8: options.append("approach")
                     now=time.monotonic()
                     if auto_speech and now-m.last_speech>15: options.append("speak")
                     if painter and auto_paint and now-m.last_paint>=a.paint_cooldown: options.extend(["paint","repaint"])
                     m.vote=vote(prompt+"\nMy thought: "+m.thought+"\nI choose one action ("+", ".join(options)+"):",options)
-                    choice=cmd.get("action") or max(m.vote,key=m.vote.get)
+                    baseline=m.vote_mean.setdefault(tuple(options),{})
+                    def logit(p):
+                        p=min(1-1e-6,max(1e-6,p))
+                        return math.log(p/(1-p))
+                    m.lift={k:logit(p)-logit(baseline.get(k,p)) for k,p in m.vote.items()}
+                    for k,p in m.vote.items(): baseline[k]=.95*baseline.get(k,p)+.05*p
+                    winner=max(m.lift,key=m.lift.get)
+                    choice=cmd.get("action") or (winner if m.lift[winner]>.35 else None)
+                    if choice=="approach" and sense(m,other)["distance"]<=1.8: choice="stay"
                     if choice in ("stay","roam","approach"): m.intent=choice
                     if choice=="speak" and mode!="zero":
                         utterance,_=generate(context(m,other)+"\nMy thought: "+m.thought+"\nWhat I say aloud to "+other.name+":",push,48)
-                        utterance=utterance.split("\n")[0][:400]
+                        utterance=utterance.split("\n")[0].split("What I say")[0].split("My next private thought:")[0].strip()[:400]
                         distance=sense(m,other)["distance"]; heard=distance<=8
-                        if heard: other.inbox=(other.inbox+[m.name+": "+utterance])[-8:]
-                        speech=(speech+[dict(speaker=m.name,text=utterance,heard=heard,distance=distance)])[-60:]
+                        if utterance and not any(line["text"].casefold()==utterance.casefold() for line in speech[-8:]):
+                            if heard: other.inbox=(other.inbox+[m.name+": "+utterance])[-8:]
+                            speech=(speech+[dict(speaker=m.name,text=utterance,heard=heard,distance=distance)])[-60:]
                         m.last_speech=now
                     if choice in ("paint","repaint") and painter and mode!="zero":
                         m.last_paint=now
@@ -504,6 +523,11 @@ def main():
                     for k in range(1,len(A)):
                         if not safe(m,other,poses[k]): scores[k]=-1e9
                     j=0 if mode=="zero" else int(scores.argmax())
+                if mode!="zero" and m.intent=="roam":
+                    valid=[k for k in (1,5,6,2,3,4) if float(scores[k])>-1e8]
+                    if valid and max(float((next_views[k]-next_views[0]).norm()) for k in valid)<1e-3:
+                        forward=[k for k in (1,5,6) if k in valid]
+                        j=random.choice(forward or valid)
                 m.pose=poses[j]; m.action=NAMES[j]
                 m.trail=(m.trail+[m.pose.tolist()])[-600:]
                 with lock:
